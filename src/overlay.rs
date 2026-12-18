@@ -11,14 +11,15 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient,
-    SetBkColor, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    HDC, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, MARGINS, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
@@ -31,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
     CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_LEFT, HWND_MESSAGE, HWND_TOPMOST,
-    IDC_ARROW, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    IDC_ARROW, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE,
     WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -41,7 +42,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::everything::{self, Hit, IpcClient, IpcError};
-use crate::gdi::{BackBuffer, Brushes, Fonts};
+use crate::gdi::{BackBuffer, Brushes, Fonts, GLASS_ALPHA};
 use crate::icons::IconCache;
 use crate::launch;
 use crate::layout::{
@@ -73,6 +74,7 @@ const EM_REPLACESEL: u32 = 0x00C2;
 
 /// Pre-encoded static UI labels (created once at startup, zero heap allocations in `paint_overlay`).
 struct StaticLabels {
+    placeholder: Vec<u16>,
     offline: Vec<u16>,
     starting_ev: Vec<u16>,
     hints: Vec<u16>,
@@ -87,6 +89,7 @@ impl StaticLabels {
     fn new() -> Self {
         let u = |s: &str| s.encode_utf16().collect();
         Self {
+            placeholder: u("Cerca fitxers amb Everything..."),
             offline: u("Everything no està en marxa · Prem Enter o fes clic aquí per iniciar-lo"),
             starting_ev: u("Iniciant Everything en segon pla..."),
             hints: u("Enter Obrir · Ctrl+Enter Carpeta · Ctrl+C Ruta · Alt+Enter Prop."),
@@ -113,6 +116,7 @@ struct OverlayState {
     dpi: u32,
     win_w: i32,
     win_h: i32,
+    edit_rect: RECT,
     last_edit_layout: (i32, u32, bool),
     palette: Palette,
     brushes: Option<Brushes>,
@@ -147,6 +151,7 @@ impl Default for OverlayState {
             dpi: 96,
             win_w: 0,
             win_h: 0,
+            edit_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             last_edit_layout: (0, 0, false),
             palette: Palette::DARK,
             brushes: None,
@@ -423,10 +428,7 @@ fn refresh_theme(hwnd: HWND) {
     if changed {
         apply_dwm(hwnd, new_pal);
         if !edit_hwnd.is_null() {
-            unsafe {
-                SetLayeredWindowAttributes(edit_hwnd, new_pal.bg, 0, LWA_COLORKEY);
-                InvalidateRect(edit_hwnd, null(), 1);
-            }
+            unsafe { InvalidateRect(edit_hwnd, null(), 1) };
         }
         invalidate(hwnd);
     }
@@ -478,6 +480,12 @@ fn layout_edit(hwnd: HWND) {
         let edit_h = scale(26, s.dpi);
         let bar_h = scale(SEARCH_BAR_HEIGHT, s.dpi);
         let top = ((bar_h - edit_h) / 2).max(2);
+        s.edit_rect = RECT {
+            left,
+            top,
+            right,
+            bottom: top + edit_h,
+        };
         Some((s.edit_hwnd, left, top, right - left, edit_h))
     });
 
@@ -559,7 +567,7 @@ pub fn show_overlay(hwnd: HWND) {
     }
     set_dpi(hwnd, dpi_x);
 
-    let (w, h, edit_hwnd) = STATE.with(|cell| {
+    let (w, h, edit_hwnd, palette) = STATE.with(|cell| {
         let mut s = cell.borrow_mut();
         s.hover = None;
         s.hover_clear = false;
@@ -567,7 +575,7 @@ pub fn show_overlay(hwnd: HWND) {
         let h = desired_height_for(&s);
         s.win_w = w;
         s.win_h = h;
-        (w, h, s.edit_hwnd)
+        (w, h, s.edit_hwnd, s.palette)
     });
 
     let work = mi.rcWork;
@@ -581,6 +589,7 @@ pub fn show_overlay(hwnd: HWND) {
     let y = (work.top + (work_h * TOP_OFFSET_PERCENT) / 100)
         .min((work.bottom - max_h - scale(16, dpi_x)).max(work.top + scale(24, dpi_x)));
 
+    apply_dwm(hwnd, palette);
     unsafe { SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW) };
     layout_edit(hwnd);
     unsafe {
@@ -588,6 +597,7 @@ pub fn show_overlay(hwnd: HWND) {
         if !edit_hwnd.is_null() {
             SetFocus(edit_hwnd);
             SendMessageW(edit_hwnd, EM_SETSEL, 0, -1);
+            InvalidateRect(edit_hwnd, null(), 1);
         }
     }
     invalidate(hwnd);
@@ -683,12 +693,16 @@ fn send_current_query(hwnd: HWND) {
 
 fn trigger_query_from_edit(hwnd: HWND, edit: HWND) {
     let len = unsafe { GetWindowTextLengthW(edit) } as usize;
-    STATE.with(|cell| {
+    let is_empty = STATE.with(|cell| {
         let mut s = cell.borrow_mut();
         s.query_w.resize(len + 1, 0);
         let n = unsafe { GetWindowTextW(edit, s.query_w.as_mut_ptr(), (len + 1) as i32) } as usize;
         s.query_w.truncate(n);
+        n == 0
     });
+    if is_empty {
+        unsafe { InvalidateRect(edit, null(), 1) };
+    }
     send_current_query(hwnd);
 }
 
@@ -1056,10 +1070,46 @@ unsafe extern "system" fn edit_subclass_proc(
     _uid_subclass: usize,
     _ref_data: usize,
 ) -> LRESULT {
+    if msg == WM_PAINT {
+        let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
+            draw_edit_placeholder(hwnd);
+        }
+        return res;
+    }
     if let Some(res) = handle_edit_message(hwnd, msg, wparam, lparam) {
         return res;
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn draw_edit_placeholder(edit: HWND) {
+    let hdc = unsafe { GetDC(edit) };
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc = client_rect(edit);
+    STATE.with(|cell| {
+        let s = cell.borrow();
+        let (Some(ref fonts), Some(ref labels)) = (&s.fonts, &s.labels) else {
+            return;
+        };
+        rc.left += scale(3, s.dpi);
+        unsafe {
+            let old = SelectObject(hdc, fonts.edit as _);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, s.palette.text_muted);
+            DrawTextW(
+                hdc,
+                labels.placeholder.as_ptr(),
+                labels.placeholder.len() as i32,
+                &mut rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+        }
+    });
+    unsafe { ReleaseDC(edit, hdc) };
 }
 
 fn handle_ipc_reply(query_id: u32, bytes: &[u8]) {
@@ -1145,8 +1195,8 @@ fn paint_overlay(hwnd: HWND) {
             let br = s.brushes.as_ref().unwrap();
             let labels = s.labels.as_ref().unwrap();
 
-            // 1. Seed DIB with sentinel alpha + theme RGB so ClearType blends cleanly on Acrylic.
-            canvas.clear_acrylic(pal.bg);
+            // 1. Fill DIB with exact theme RGB so ClearType anti-aliasing blends cleanly.
+            canvas.clear_solid(pal.bg);
 
             // 2. Search icon (magnifying glass U+E721)
             let bar_h = scale(SEARCH_BAR_HEIGHT, dpi);
@@ -1439,9 +1489,11 @@ fn paint_overlay(hwnd: HWND) {
                 }
             }
 
-            // 5. Finalize alpha channel so Windows 11 Acrylic shows through untouched pixels
-            //    while all GDI text/shapes stay 100% opaque. (DWM draws the native rounded border.)
-            canvas.finalize_acrylic_alpha();
+            // 5. Convert DIB to smooth frosted-glass premultiplied BGRA (no ClearType halos!)
+            //    and cut out the exact EDIT rect so EDIT (LWA_ALPHA = GLASS_ALPHA) composites
+            //    once instead of twice — 100% seamless glass across the entire search bar.
+            canvas.finalize_glass_alpha(pal.bg);
+            canvas.clear_transparent_rect(s.edit_rect);
 
             // 6. Draw 32-bit RGBA Shell icons AFTER alpha finalization so they blend smoothly.
             if draw_shell_icons {
@@ -1467,8 +1519,6 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_CREATE => {
             let edit_cls = to_wide("EDIT");
             let empty = to_wide("");
-            let cue = to_wide("Cerca fitxers amb Everything...");
-            let bg_key = STATE.with(|c| c.borrow().palette.bg);
             let edit = unsafe {
                 let hinst = GetModuleHandleW(null()) as HINSTANCE;
                 let edit = CreateWindowExW(
@@ -1485,11 +1535,10 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                     hinst,
                     null_mut(),
                 );
-                // Transparent colorkey lets native Windows 11 Acrylic shine seamlessly behind the text.
+                // Uniform glass opacity matching `finalize_glass_alpha` (zero seam, crisp ClearType!).
                 if !edit.is_null() {
-                    SetLayeredWindowAttributes(edit, bg_key, 0, LWA_COLORKEY);
+                    SetLayeredWindowAttributes(edit, 0, GLASS_ALPHA, LWA_ALPHA);
                     SetWindowSubclass(edit, Some(edit_subclass_proc), 1, 0);
-                    SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
                 edit
             };

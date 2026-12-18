@@ -216,15 +216,11 @@ impl BackBuffer {
             }
             SetBkMode(self.dc, TRANSPARENT as i32);
         }
-        let len = if self.bits.is_null() {
-            0
-        } else {
-            (self.w as usize).saturating_mul(self.h as usize)
-        };
         Canvas {
             dc: self.dc,
             bits: self.bits,
-            len,
+            w: self.w,
+            h: self.h,
             _lifetime: std::marker::PhantomData,
         }
     }
@@ -256,40 +252,79 @@ impl Drop for BackBuffer {
 pub struct Canvas<'a> {
     dc: HDC,
     bits: *mut u32,
-    len: usize,
+    w: i32,
+    h: i32,
     _lifetime: std::marker::PhantomData<&'a mut BackBuffer>,
 }
 
+/// Frosted glass base opacity (0..255). Shared by both the DIB background and the layered EDIT
+/// child so their Acrylic compositing matches identically with zero visible seam.
+pub const GLASS_ALPHA: u8 = 228;
+
 impl Canvas<'_> {
-    /// Seeds the DIB with the theme background RGB and sentinel alpha `0x01`.
-    /// ClearType text drawn afterward blends against the exact theme color while clearing
-    /// alpha to `0x00`, letting `finalize_acrylic_alpha` separate untouched Acrylic backdrop
-    /// pixels (`0x01 -> transparent`) from painted UI pixels (`0x00 -> opaque`).
-    pub fn clear_acrylic(&mut self, theme_bg: COLORREF) {
-        if self.bits.is_null() || self.len == 0 {
+    /// Fills the DIB with the solid theme background RGB so ClearType anti-aliasing blends
+    /// smoothly against the exact theme color in both Dark & Light modes.
+    pub fn clear_solid(&mut self, theme_bg: COLORREF) {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
             return;
         }
-        let sentinel = colorref_to_bgra(theme_bg, 0x01);
-        // SAFETY: `self.bits` points to `self.len` valid `u32` pixels in the DIBSection.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
-        pixels.fill(sentinel);
+        let len = (self.w as usize).saturating_mul(self.h as usize);
+        let bg = colorref_to_bgra(theme_bg, 0);
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
+        pixels.fill(bg);
     }
 
-    /// Converts sentinel background pixels (`alpha == 0x01`) to fully transparent (`0x00000000`)
-    /// so Windows 11 Acrylic shines through, and promotes GDI-painted pixels (`alpha == 0x00`)
-    /// to fully opaque (`0xFF`). Call this BEFORE `draw_icon` so 32-bit RGBA icons blend natively.
-    pub fn finalize_acrylic_alpha(&mut self) {
-        if self.bits.is_null() || self.len == 0 {
+    /// Converts GDI-rendered pixels into smooth premultiplied BGRA frosted glass:
+    /// - Background pixels receive `GLASS_ALPHA` (letting Windows 11 Acrylic shine smoothly through)
+    /// - Anti-aliased text/shapes ramp smoothly from `GLASS_ALPHA` up to `255` (zero halos/fringes!)
+    /// Call BEFORE `clear_transparent_rect` and `draw_icon`.
+    pub fn finalize_glass_alpha(&mut self, theme_bg: COLORREF) {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
             return;
         }
         unsafe { GdiFlush() };
-        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
+        let len = (self.w as usize).saturating_mul(self.h as usize);
+        let bg_r = (theme_bg & 0xFF) as i32;
+        let bg_g = ((theme_bg >> 8) & 0xFF) as i32;
+        let bg_b = ((theme_bg >> 16) & 0xFF) as i32;
+        let base_a = GLASS_ALPHA as u32;
+        let range_a = 255u32 - base_a;
+
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
         for px in pixels.iter_mut() {
-            if (*px >> 24) == 0x01 {
-                *px = 0;
-            } else {
-                *px |= 0xFF00_0000;
-            }
+            let p = *px;
+            let r = ((p >> 16) & 0xFF) as i32;
+            let g = ((p >> 8) & 0xFF) as i32;
+            let b = (p & 0xFF) as i32;
+
+            let diff = (r - bg_r).abs().max((g - bg_g).abs()).max((b - bg_b).abs()) as u32;
+            let a = base_a + (range_a * diff) / 255;
+
+            let pr = ((r as u32) * a + 127) / 255;
+            let pg = ((g as u32) * a + 127) / 255;
+            let pb = ((b as u32) * a + 127) / 255;
+            *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+        }
+    }
+
+    /// Clears a sub-rectangle to fully transparent (`0x00000000`) so a layered child window
+    /// (`EDIT` with `LWA_ALPHA = GLASS_ALPHA`) composites cleanly once instead of twice.
+    pub fn clear_transparent_rect(&mut self, rc: RECT) {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
+            return;
+        }
+        let x0 = rc.left.clamp(0, self.w) as usize;
+        let x1 = rc.right.clamp(0, self.w) as usize;
+        let y0 = rc.top.clamp(0, self.h) as usize;
+        let y1 = rc.bottom.clamp(0, self.h) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = self.w as usize;
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, stride * self.h as usize) };
+        for y in y0..y1 {
+            let row = y * stride;
+            pixels[row + x0..row + x1].fill(0);
         }
     }
 
