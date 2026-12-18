@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
     CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_LEFT, HWND_MESSAGE, HWND_TOPMOST,
-    IDC_ARROW, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    IDC_ARROW, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE,
     WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -423,7 +423,10 @@ fn refresh_theme(hwnd: HWND) {
     if changed {
         apply_dwm(hwnd, new_pal);
         if !edit_hwnd.is_null() {
-            unsafe { InvalidateRect(edit_hwnd, null(), 1) };
+            unsafe {
+                SetLayeredWindowAttributes(edit_hwnd, new_pal.bg, 0, LWA_COLORKEY);
+                InvalidateRect(edit_hwnd, null(), 1);
+            }
         }
         invalidate(hwnd);
     }
@@ -1145,21 +1148,8 @@ fn paint_overlay(hwnd: HWND) {
             // 1. Seed DIB with sentinel alpha + theme RGB so ClearType blends cleanly on Acrylic.
             canvas.clear_acrylic(pal.bg);
 
-            // Subtle solid input pill behind the EDIT control so typing/caret/selection are 100% crisp.
-            let bar_h = scale(SEARCH_BAR_HEIGHT, dpi);
-            let pill_pad_x = scale(10, dpi);
-            let pill_pad_y = scale(9, dpi);
-            canvas.fill_round_rect(
-                pill_pad_x,
-                pill_pad_y,
-                w - pill_pad_x,
-                bar_h - pill_pad_y,
-                scale(16, dpi),
-                br.bg,
-                br.null_pen,
-            );
-
             // 2. Search icon (magnifying glass U+E721)
+            let bar_h = scale(SEARCH_BAR_HEIGHT, dpi);
             canvas.set_font(fonts.icon_search);
             canvas.set_text_color(pal.accent);
             canvas.draw_text(
@@ -1449,10 +1439,8 @@ fn paint_overlay(hwnd: HWND) {
                 }
             }
 
-            canvas.stroke_rect(w, h, br.border_pen);
-
             // 5. Finalize alpha channel so Windows 11 Acrylic shows through untouched pixels
-            //    while all GDI text/shapes stay 100% opaque.
+            //    while all GDI text/shapes stay 100% opaque. (DWM draws the native rounded border.)
             canvas.finalize_acrylic_alpha();
 
             // 6. Draw 32-bit RGBA Shell icons AFTER alpha finalization so they blend smoothly.
@@ -1480,6 +1468,7 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             let edit_cls = to_wide("EDIT");
             let empty = to_wide("");
             let cue = to_wide("Cerca fitxers amb Everything...");
+            let bg_key = STATE.with(|c| c.borrow().palette.bg);
             let edit = unsafe {
                 let hinst = GetModuleHandleW(null()) as HINSTANCE;
                 let edit = CreateWindowExW(
@@ -1496,9 +1485,9 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                     hinst,
                     null_mut(),
                 );
-                // Full-opacity layered child ensures crisp text, caret & mouse selection over DWM Acrylic.
+                // Transparent colorkey lets native Windows 11 Acrylic shine seamlessly behind the text.
                 if !edit.is_null() {
-                    SetLayeredWindowAttributes(edit, 0, 255, LWA_ALPHA);
+                    SetLayeredWindowAttributes(edit, bg_key, 0, LWA_COLORKEY);
                     SetWindowSubclass(edit, Some(edit_subclass_proc), 1, 0);
                     SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }

@@ -32,7 +32,7 @@ pub struct Palette {
 impl Palette {
     pub const DARK: Self = Self {
         is_dark: true,
-        bg: rgb(32, 32, 32),
+        bg: rgb(44, 44, 44),
         border: rgb(68, 68, 68),
         divider: rgb(52, 52, 52),
         row_selected: rgb(52, 56, 66),
@@ -49,7 +49,7 @@ impl Palette {
 
     pub const LIGHT: Self = Self {
         is_dark: false,
-        bg: rgb(249, 249, 249),
+        bg: rgb(246, 246, 246),
         border: rgb(212, 212, 212),
         divider: rgb(229, 229, 229),
         row_selected: rgb(232, 241, 252),

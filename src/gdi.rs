@@ -7,11 +7,11 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, GetStockObject, GetTextExtentPoint32W,
-    Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HPEN, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RGBQUAD, SRCCOPY, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, GetTextExtentPoint32W, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HPEN, OUT_DEFAULT_PRECIS, PS_NULL,
+    RGBQUAD, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
@@ -107,7 +107,6 @@ pub struct Brushes {
     pub row_hover: HBRUSH,
     pub accent: HBRUSH,
     pub scrollbar: HBRUSH,
-    pub border_pen: HPEN,
     pub null_pen: HPEN,
 }
 
@@ -121,7 +120,6 @@ impl Brushes {
                 row_hover: CreateSolidBrush(p.row_hover),
                 accent: CreateSolidBrush(p.accent),
                 scrollbar: CreateSolidBrush(p.scrollbar),
-                border_pen: CreatePen(PS_SOLID as i32, 1, p.border),
                 null_pen: CreatePen(PS_NULL as i32, 0, 0),
             }
         }
@@ -137,7 +135,6 @@ impl Drop for Brushes {
             self.row_hover as _,
             self.accent as _,
             self.scrollbar as _,
-            self.border_pen as _,
             self.null_pen as _,
         ] {
             if !obj.is_null() {
@@ -314,16 +311,6 @@ impl Canvas<'_> {
             let op = SelectObject(self.dc, null_pen as _);
             let ob = SelectObject(self.dc, brush as _);
             RoundRect(self.dc, left, top, right, bottom, radius, radius);
-            SelectObject(self.dc, ob);
-            SelectObject(self.dc, op);
-        }
-    }
-
-    pub fn stroke_rect(&self, w: i32, h: i32, pen: HPEN) {
-        unsafe {
-            let op = SelectObject(self.dc, pen as _);
-            let ob = SelectObject(self.dc, GetStockObject(NULL_BRUSH as i32));
-            Rectangle(self.dc, 0, 0, w, h);
             SelectObject(self.dc, ob);
             SelectObject(self.dc, op);
         }
