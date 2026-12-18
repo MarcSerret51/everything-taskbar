@@ -40,11 +40,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::everything::{self, Hit, IpcClient, IpcError};
 use crate::gdi::{BackBuffer, Brushes, Fonts};
+use crate::icons::IconCache;
 use crate::launch;
 use crate::layout::{
     scale, CLEAR_BTN_SIZE, FOOTER_HEIGHT, LIST_PAD_Y, MAX_RESULTS, OVERLAY_WIDTH, ROW_HEIGHT,
-    ROW_MARGIN_X, ROW_RADIUS, SEARCH_BAR_HEIGHT, SEARCH_EDIT_LEFT, SEARCH_EDIT_RIGHT_PAD,
-    SEARCH_ICON_LEFT, TOP_OFFSET_PERCENT, VISIBLE_ROWS,
+    ROW_ICON_SIZE, ROW_MARGIN_X, ROW_RADIUS, SEARCH_BAR_HEIGHT, SEARCH_EDIT_LEFT,
+    SEARCH_EDIT_RIGHT_PAD, SEARCH_ICON_LEFT, TOP_OFFSET_PERCENT, VISIBLE_ROWS,
 };
 use crate::theme::{self, Palette};
 
@@ -94,6 +95,7 @@ struct OverlayState {
     brushes: Option<Brushes>,
     fonts: Option<Fonts>,
     backbuffer: BackBuffer,
+    icons: IconCache,
     labels: Option<StaticLabels>,
     query_w: Vec<u16>,
     footer_w: Vec<u16>,
@@ -124,6 +126,7 @@ impl Default for OverlayState {
             brushes: None,
             fonts: None,
             backbuffer: BackBuffer::default(),
+            icons: IconCache::default(),
             labels: None,
             query_w: Vec::with_capacity(64),
             footer_w: Vec::with_capacity(64),
@@ -943,11 +946,19 @@ fn paint_overlay(hwnd: HWND) {
     if w > 0 && h > 0 {
         STATE.with(|cell| {
             let mut s = cell.borrow_mut();
+            let s = &mut *s;
             let dpi = s.dpi;
             let pal = s.palette;
             if s.fonts.is_none() || s.brushes.is_none() || s.labels.is_none() {
                 return;
             }
+            // Resolve real Shell icons for visible rows before borrowing immutable paint resources.
+            let mut row_icons = [null_mut(); VISIBLE_ROWS];
+            let shown = s.hits.len().min(VISIBLE_ROWS);
+            for (slot, hit) in row_icons.iter_mut().zip(s.hits.iter().skip(s.scroll)).take(shown) {
+                *slot = s.icons.icon_for(&hit.full_path_z, hit.is_folder);
+            }
+
             let canvas = s.backbuffer.canvas(hdc, w, h);
             let fonts = s.fonts.as_ref().unwrap();
             let br = s.brushes.as_ref().unwrap();
@@ -1039,8 +1050,7 @@ fn paint_overlay(hwnd: HWND) {
                     let rad = scale(ROW_RADIUS, dpi) * 2;
                     let has_scroll = s.hits.len() > VISIBLE_ROWS;
                     let right_edge = w - margin_x - if has_scroll { scale(8, dpi) } else { 0 };
-                    let shown = s.hits.len().min(VISIBLE_ROWS);
-
+                    let icon_sz = scale(ROW_ICON_SIZE, dpi);
                     for i in 0..shown {
                         let idx = s.scroll + i;
                         let Some(hit) = s.hits.get(idx) else {
@@ -1076,23 +1086,30 @@ fn paint_overlay(hwnd: HWND) {
                             }
                         }
 
-                        // Folder / file glyph
-                        canvas.set_font(fonts.icon_item);
-                        canvas.set_text_color(if hit.is_folder {
-                            pal.folder_icon
+                        // Real Windows Shell icon (with Segoe Fluent glyph fallback if unavailable)
+                        let hicon = row_icons[i];
+                        if !hicon.is_null() {
+                            let icon_x = margin_x + scale(14, dpi);
+                            let icon_y = top + (row_h - icon_sz) / 2;
+                            canvas.draw_icon(hicon, icon_x, icon_y, icon_sz);
                         } else {
-                            pal.file_icon
-                        });
-                        canvas.draw_text(
-                            &[if hit.is_folder { 0xE8B7 } else { 0xE8A5 }],
-                            RECT {
-                                left: margin_x + scale(12, dpi),
-                                top,
-                                right: margin_x + scale(40, dpi),
-                                bottom,
-                            },
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
+                            canvas.set_font(fonts.icon_item);
+                            canvas.set_text_color(if hit.is_folder {
+                                pal.folder_icon
+                            } else {
+                                pal.file_icon
+                            });
+                            canvas.draw_text(
+                                &[if hit.is_folder { 0xE8B7 } else { 0xE8A5 }],
+                                RECT {
+                                    left: margin_x + scale(12, dpi),
+                                    top,
+                                    right: margin_x + scale(40, dpi),
+                                    bottom,
+                                },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
+                        }
 
                         // Filename (multi-span with bold match highlights)
                         let text_left = margin_x + scale(46, dpi);
@@ -1412,6 +1429,7 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             STATE.with(|cell| {
                 let mut s = cell.borrow_mut();
                 s.backbuffer.release();
+                s.icons = IconCache::default();
                 s.fonts = None;
                 s.brushes = None;
             });

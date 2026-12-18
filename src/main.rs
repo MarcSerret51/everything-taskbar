@@ -3,6 +3,7 @@
 
 mod everything;
 mod gdi;
+mod icons;
 mod launch;
 mod layout;
 mod overlay;
@@ -11,6 +12,9 @@ mod theme;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -29,7 +33,32 @@ use overlay::{to_wide, HOTKEY_ID, OVERLAY_CLASS, WM_APP_TOGGLE};
 const HOTKEY_MODIFIERS: u32 = MOD_ALT | MOD_NOREPEAT;
 const HOTKEY_VK: u32 = VK_SPACE as u32;
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        // SAFETY: Initializes single-threaded COM apartment for Shell icon & ShellExecute APIs.
+        let hr = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self(hr >= 0)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Matches successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn main() {
+    let _com = ComGuard::init();
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     let mutex_name = to_wide("Local\\everything-taskbar");

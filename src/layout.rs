@@ -9,6 +9,7 @@ pub const CLEAR_BTN_SIZE: i32 = 28;
 
 pub const LIST_PAD_Y: i32 = 6;
 pub const ROW_HEIGHT: i32 = 52;
+pub const ROW_ICON_SIZE: i32 = 24;
 pub const ROW_MARGIN_X: i32 = 8;
 pub const ROW_RADIUS: i32 = 6;
 pub const VISIBLE_ROWS: usize = 10;

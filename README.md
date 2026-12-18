@@ -4,7 +4,7 @@ Tiny native Windows 11 quick-search launcher written in Rust (~155 KiB single bi
 
 ## Features
 
-- **Instant Everything search:** zero-debounce UTF-16 IPC v2 (`EVERYTHING_IPC_COPYDATA_QUERY2W`) with bold match highlights and folder/file indicators.
+- **Instant Everything search:** zero-debounce UTF-16 IPC v2 (`EVERYTHING_IPC_COPYDATA_QUERY2W`) with bold match highlights and real Windows Shell file/folder/app icons.
 - **Spotlight / Raycast-style centered overlay:** opens on the active cursor monitor with Per-Monitor v2 DPI scaling, native Windows 11 rounded corners, and automatic light/dark theme detection.
 - **Trigger anywhere:** global **`Alt+Space`** hotkey and/or single-click toggle when pinned to the Windows taskbar (single-instance mutex).
 - **Minimal footprint:** ~155 KiB release binary, zero allocations per paint frame, ~0.34 MB working set when idle.
@@ -45,6 +45,7 @@ cargo build --release
 - `src/everything.rs` — Pure-Rust Everything 1.4 IPC v2 (`QUERY2W` / `LIST2`) client & bounds-checked parser
 - `src/overlay.rs` — Centered Win32 overlay window, keyboard/mouse handling, DWM styling
 - `src/gdi.rs` — Safe RAII (`Drop`) wrappers for GDI fonts, brushes, backbuffer, and drawing canvas
+- `src/icons.rs` — Cached real Windows Shell file/folder/app icons (`SHGetFileInfoW` + `OwnedIcon` RAII)
 - `src/theme.rs` — Windows light/dark theme detection (`AppsUseLightTheme`) and palettes
 - `src/launch.rs` — `ShellExecuteW` file open & Explorer `/select`
 - `src/layout.rs` — Logical 96-DPI layout constants

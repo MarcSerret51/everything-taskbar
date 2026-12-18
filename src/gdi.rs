@@ -11,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH,
     HDC, HFONT, HPEN, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
 use crate::layout::scale;
 use crate::theme::Palette;
@@ -260,6 +261,14 @@ impl Canvas {
         // SAFETY: Passing explicit length `text.len()` and valid output `SIZE`.
         unsafe { GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len() as i32, &mut sz) };
         sz.cx
+    }
+
+    pub fn draw_icon(&self, icon: HICON, x: i32, y: i32, size: i32) {
+        if icon.is_null() || size <= 0 {
+            return;
+        }
+        // SAFETY: `self.dc` is an active memory DC and `icon` is a valid `HICON` from `IconCache`.
+        unsafe { DrawIconEx(self.dc, x, y, icon, size, size, 0, null_mut(), DI_NORMAL) };
     }
 
     pub fn blit_to(&self, dst_dc: HDC, w: i32, h: i32) {
