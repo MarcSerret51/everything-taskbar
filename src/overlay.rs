@@ -477,7 +477,7 @@ fn layout_edit(hwnd: HWND) {
             scale(18, s.dpi)
         };
         let right = (client_w - right_pad).max(left + 40);
-        let edit_h = scale(26, s.dpi);
+        let edit_h = scale(32, s.dpi);
         let bar_h = scale(SEARCH_BAR_HEIGHT, s.dpi);
         let top = ((bar_h - edit_h) / 2).max(2);
         s.edit_rect = RECT {
@@ -1094,7 +1094,7 @@ fn draw_edit_placeholder(edit: HWND) {
         let (Some(ref fonts), Some(ref labels)) = (&s.fonts, &s.labels) else {
             return;
         };
-        rc.left += scale(3, s.dpi);
+        rc.left += scale(4, s.dpi);
         unsafe {
             let old = SelectObject(hdc, fonts.edit as _);
             SetBkMode(hdc, TRANSPARENT as i32);
@@ -1375,8 +1375,8 @@ fn paint_overlay(hwnd: HWND) {
                         // Filename (multi-span with bold match highlights)
                         let text_left = margin_x + scale(46, dpi);
                         let text_right = (meta_right - meta_reserve).max(text_left + scale(80, dpi));
-                        let name_top = top + scale(7, dpi);
-                        let name_bottom = top + scale(28, dpi);
+                        let name_top = top + scale(6, dpi);
+                        let name_bottom = top + scale(29, dpi);
                         let mut cur_x = text_left;
 
                         for span in &hit.spans {
@@ -1415,9 +1415,9 @@ fn paint_overlay(hwnd: HWND) {
                             path_slice,
                             RECT {
                                 left: text_left,
-                                top: top + scale(28, dpi),
+                                top: top + scale(29, dpi),
                                 right: text_right,
-                                bottom: bottom - scale(5, dpi),
+                                bottom: bottom - scale(4, dpi),
                             },
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX,
                         );
@@ -1527,9 +1527,9 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                     empty.as_ptr(),
                     WS_CHILD | WS_VISIBLE | ES_LEFT as u32 | ES_AUTOHSCROLL as u32,
                     SEARCH_EDIT_LEFT,
-                    16,
+                    13,
                     OVERLAY_WIDTH - SEARCH_EDIT_LEFT - 18,
-                    26,
+                    32,
                     hwnd,
                     ID_EDIT as _,
                     hinst,
