@@ -1,14 +1,14 @@
-//! Centered Spotlight/Raycast-style search overlay window.
-//! All application logic and GDI resource lifetimes are safe Rust; `unsafe` is restricted
-//! to tight FFI blocks around Win32 API calls and the 3 OS window-procedure entry points.
+//! Centered Spotlight/Raycast-style search overlay window with Windows 11 Acrylic backdrop,
+//! real Shell file icons, size/date metadata, quick clipboard/properties actions, and Everything auto-start.
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient,
@@ -18,24 +18,26 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, MARGINS, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_LEFT, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_LEFT, HWND_MESSAGE, HWND_TOPMOST,
+    IDC_ARROW, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE,
+    WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use crate::everything::{self, Hit, IpcClient, IpcError};
@@ -57,30 +59,51 @@ pub const HOTKEY_ID: i32 = 1;
 const ID_EDIT: usize = 101;
 const ID_MENU_OPEN: usize = 201;
 const ID_MENU_FOLDER: usize = 202;
-const ID_MENU_EXIT: usize = 203;
+const ID_MENU_COPY_PATH: usize = 203;
+const ID_MENU_COPY_FILE: usize = 204;
+const ID_MENU_PROPS: usize = 205;
+const ID_MENU_EXIT: usize = 206;
+
+const TIMER_TOAST: usize = 1;
+const TIMER_RETRY_EV: usize = 2;
+const MAX_EV_RETRIES: u8 = 24; // 24 * 250ms = 6 seconds
+
 const EM_GETSEL: u32 = 0x00B0;
 const EM_REPLACESEL: u32 = 0x00C2;
 
 /// Pre-encoded static UI labels (created once at startup, zero heap allocations in `paint_overlay`).
 struct StaticLabels {
     offline: Vec<u16>,
+    starting_ev: Vec<u16>,
     hints: Vec<u16>,
     no_results_prefix: Vec<u16>,
     one_result: Vec<u16>,
     many_suffix: Vec<u16>,
+    toast_path: Vec<u16>,
+    toast_file: Vec<u16>,
 }
 
 impl StaticLabels {
     fn new() -> Self {
         let u = |s: &str| s.encode_utf16().collect();
         Self {
-            offline: u("Everything no està en marxa. Obre Everything per cercar."),
-            hints: u("Enter Obrir  ·  Ctrl+Enter Carpeta  ·  Esc Tancar"),
+            offline: u("Everything no està en marxa · Prem Enter o fes clic aquí per iniciar-lo"),
+            starting_ev: u("Iniciant Everything en segon pla..."),
+            hints: u("Enter Obrir · Ctrl+Enter Carpeta · Ctrl+C Ruta · Alt+Enter Prop."),
             no_results_prefix: u("Cap resultat per a \""),
-            one_result: u("1 resultat  ·  Everything"),
-            many_suffix: u(" resultats  ·  Everything"),
+            one_result: u("1 resultat · Everything"),
+            many_suffix: u(" resultats · Everything"),
+            toast_path: u("Ruta copiada al porta-retalls"),
+            toast_file: u("Fitxer copiat al porta-retalls"),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    None,
+    PathCopied,
+    FileCopied,
 }
 
 struct OverlayState {
@@ -108,6 +131,9 @@ struct OverlayState {
     hover_clear: bool,
     tracking_mouse: bool,
     everything_offline: bool,
+    starting_everything: bool,
+    ev_retries_left: u8,
+    toast: ToastKind,
     in_menu: bool,
     suppress_change: bool,
 }
@@ -139,6 +165,9 @@ impl Default for OverlayState {
             hover_clear: false,
             tracking_mouse: false,
             everything_offline: false,
+            starting_everything: false,
+            ev_retries_left: 0,
+            toast: ToastKind::None,
             in_menu: false,
             suppress_change: false,
         }
@@ -189,12 +218,26 @@ fn cursor_pos() -> POINT {
     pt
 }
 
-fn is_ctrl_down() -> bool {
-    (unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000) != 0
+fn is_key_down(vk: u16) -> bool {
+    (unsafe { GetKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
 fn invalidate(hwnd: HWND) {
     unsafe { InvalidateRect(hwnd, null(), 0) };
+}
+
+fn edit_has_selection(edit: HWND) -> bool {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            &mut start as *mut u32 as WPARAM,
+            &mut end as *mut u32 as LPARAM,
+        );
+    }
+    start != end
 }
 
 fn rebuild_footer_label(s: &mut OverlayState) {
@@ -327,10 +370,18 @@ pub fn create_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
 }
 
 fn apply_dwm(hwnd: HWND, palette: Palette) {
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
     let dark: i32 = i32::from(palette.is_dark);
     let corner: u32 = DWMWCP_ROUND as u32;
     let border: COLORREF = palette.border;
+    let backdrop: i32 = DWMSBT_TRANSIENTWINDOW; // Windows 11 native Acrylic for floating overlays
     unsafe {
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -349,6 +400,12 @@ fn apply_dwm(hwnd: HWND, palette: Palette) {
             &border as *const COLORREF as *const _,
             std::mem::size_of::<COLORREF>() as u32,
         );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &backdrop as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -360,16 +417,18 @@ fn refresh_theme(hwnd: HWND) {
             return (false, s.edit_hwnd);
         }
         s.palette = new_pal;
-        // Old `Brushes` is dropped automatically via `impl Drop`.
         s.brushes = Some(Brushes::create(new_pal));
         (true, s.edit_hwnd)
     });
     if changed {
         apply_dwm(hwnd, new_pal);
-        invalidate(hwnd);
         if !edit_hwnd.is_null() {
-            unsafe { InvalidateRect(edit_hwnd, null(), 1) };
+            unsafe {
+                SetLayeredWindowAttributes(edit_hwnd, new_pal.bg, 0, LWA_COLORKEY);
+                InvalidateRect(edit_hwnd, null(), 1);
+            }
         }
+        invalidate(hwnd);
     }
 }
 
@@ -382,7 +441,6 @@ fn set_dpi(hwnd: HWND, new_dpi: u32) {
         s.dpi = new_dpi;
         let fonts = Fonts::create(new_dpi);
         let ef = fonts.edit;
-        // Old `Fonts` is dropped automatically via `impl Drop`.
         s.fonts = Some(fonts);
         (s.edit_hwnd, ef)
     });
@@ -536,12 +594,23 @@ pub fn show_overlay(hwnd: HWND) {
 }
 
 pub fn hide_overlay(hwnd: HWND) {
-    unsafe { ShowWindow(hwnd, SW_HIDE) };
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        KillTimer(hwnd, TIMER_TOAST);
+    }
     STATE.with(|cell| {
-        cell.borrow_mut().backbuffer.release();
+        let mut s = cell.borrow_mut();
+        s.toast = ToastKind::None;
+        s.backbuffer.release();
     });
-    // Trim idle working set pages so background RAM stays < 1 MB.
+    // Trim idle working set pages so background RAM stays < 0.5 MB.
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
+
+fn show_toast(hwnd: HWND, kind: ToastKind) {
+    STATE.with(|cell| cell.borrow_mut().toast = kind);
+    unsafe { SetTimer(hwnd, TIMER_TOAST, 1500, None) };
+    invalidate(hwnd);
 }
 
 fn clear_query(hwnd: HWND) {
@@ -555,6 +624,7 @@ fn clear_query(hwnd: HWND) {
         s.scroll = 0;
         s.hover = None;
         s.everything_offline = false;
+        s.starting_everything = false;
         s.suppress_change = true;
         s.edit_hwnd
     });
@@ -569,15 +639,10 @@ fn clear_query(hwnd: HWND) {
     resize_to_content(hwnd);
 }
 
-fn trigger_query_from_edit(hwnd: HWND, edit: HWND) {
-    let len = unsafe { GetWindowTextLengthW(edit) } as usize;
+fn send_current_query(hwnd: HWND) {
     let (ipc_hwnd, qid, trimmed) = STATE.with(|cell| {
         let mut s = cell.borrow_mut();
-        s.query_w.resize(len + 1, 0);
-        let n = unsafe { GetWindowTextW(edit, s.query_w.as_mut_ptr(), (len + 1) as i32) } as usize;
-        s.query_w.truncate(n);
         s.query_id = s.query_id.wrapping_add(1);
-
         let trimmed = trim_wide(&s.query_w);
         if trimmed.is_empty() {
             s.hits.clear();
@@ -587,6 +652,7 @@ fn trigger_query_from_edit(hwnd: HWND, edit: HWND) {
             s.scroll = 0;
             s.hover = None;
             s.everything_offline = false;
+            s.starting_everything = false;
             return (null_mut(), s.query_id, Vec::new());
         }
         (s.ipc_hwnd, s.query_id, trimmed.to_vec())
@@ -615,12 +681,39 @@ fn trigger_query_from_edit(hwnd: HWND, edit: HWND) {
     }
 }
 
-fn launch_index(hwnd: HWND, idx: usize, open_folder: bool) {
-    let path_z = STATE.with(|cell| {
-        let s = cell.borrow();
-        s.hits.get(idx).map(|h| h.full_path_z.clone())
+fn trigger_query_from_edit(hwnd: HWND, edit: HWND) {
+    let len = unsafe { GetWindowTextLengthW(edit) } as usize;
+    STATE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.query_w.resize(len + 1, 0);
+        let n = unsafe { GetWindowTextW(edit, s.query_w.as_mut_ptr(), (len + 1) as i32) } as usize;
+        s.query_w.truncate(n);
     });
-    let Some(full_path_z) = path_z else {
+    send_current_query(hwnd);
+}
+
+fn try_start_everything(hwnd: HWND) {
+    let already_starting = STATE.with(|c| c.borrow().starting_everything);
+    if already_starting {
+        return;
+    }
+    if everything::launch_everything_background() {
+        STATE.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.starting_everything = true;
+            s.ev_retries_left = MAX_EV_RETRIES;
+        });
+        unsafe { SetTimer(hwnd, TIMER_RETRY_EV, 250, None) };
+        invalidate(hwnd);
+    }
+}
+
+fn selected_path_z(idx: usize) -> Option<Vec<u16>> {
+    STATE.with(|cell| cell.borrow().hits.get(idx).map(|h| h.full_path_z.clone()))
+}
+
+fn launch_index(hwnd: HWND, idx: usize, open_folder: bool) {
+    let Some(full_path_z) = selected_path_z(idx) else {
         return;
     };
     clear_query(hwnd);
@@ -630,6 +723,35 @@ fn launch_index(hwnd: HWND, idx: usize, open_folder: bool) {
     } else {
         launch::open_item_wide(&full_path_z);
     }
+}
+
+fn copy_item(hwnd: HWND, idx: usize, as_file: bool) {
+    let Some(full_path_z) = selected_path_z(idx) else {
+        return;
+    };
+    let ok = if as_file {
+        launch::copy_file_to_clipboard(hwnd, &full_path_z)
+    } else {
+        launch::copy_path_to_clipboard(hwnd, &full_path_z)
+    };
+    if ok {
+        show_toast(
+            hwnd,
+            if as_file {
+                ToastKind::FileCopied
+            } else {
+                ToastKind::PathCopied
+            },
+        );
+    }
+}
+
+fn show_properties_index(hwnd: HWND, idx: usize) {
+    let Some(full_path_z) = selected_path_z(idx) else {
+        return;
+    };
+    hide_overlay(hwnd);
+    launch::show_properties_wide(&full_path_z);
 }
 
 fn move_selection(hwnd: HWND, delta: isize) {
@@ -733,13 +855,20 @@ fn show_context_menu(hwnd: HWND, hit_idx: Option<usize>) {
     if menu.is_null() {
         return;
     }
-    let open_lbl = to_wide("Obrir");
-    let folder_lbl = to_wide("Obrir la carpeta contenidora");
+    let open_lbl = to_wide("Obrir\tEnter");
+    let folder_lbl = to_wide("Obrir la carpeta contenidora\tCtrl+Enter");
+    let copy_path_lbl = to_wide("Copiar ruta\tCtrl+C");
+    let copy_file_lbl = to_wide("Copiar fitxer\tCtrl+Shift+C");
+    let props_lbl = to_wide("Propietats\tAlt+Enter");
     let exit_lbl = to_wide("Sortir d'Everything Search");
     unsafe {
         if hit_idx.is_some() {
             AppendMenuW(menu, MF_STRING, ID_MENU_OPEN, open_lbl.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_MENU_FOLDER, folder_lbl.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, ID_MENU_COPY_PATH, copy_path_lbl.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_MENU_COPY_FILE, copy_file_lbl.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_MENU_PROPS, props_lbl.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
         AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, exit_lbl.as_ptr());
@@ -770,6 +899,21 @@ fn show_context_menu(hwnd: HWND, hit_idx: Option<usize>) {
         ID_MENU_FOLDER => {
             if let Some(idx) = hit_idx {
                 launch_index(hwnd, idx, true);
+            }
+        }
+        ID_MENU_COPY_PATH => {
+            if let Some(idx) = hit_idx {
+                copy_item(hwnd, idx, false);
+            }
+        }
+        ID_MENU_COPY_FILE => {
+            if let Some(idx) = hit_idx {
+                copy_item(hwnd, idx, true);
+            }
+        }
+        ID_MENU_PROPS => {
+            if let Some(idx) = hit_idx {
+                show_properties_index(hwnd, idx);
             }
         }
         ID_MENU_EXIT => unsafe { PostQuitMessage(0) },
@@ -818,8 +962,20 @@ fn delete_prev_word(edit: HWND) {
 fn handle_edit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let overlay = OVERLAY_HWND.with(|c| c.get());
     match msg {
+        WM_SYSKEYDOWN => {
+            // Alt+Enter -> Windows Properties dialog for the selected item.
+            let alt = (lparam & (1 << 29)) != 0;
+            if alt && (wparam as u16) == VK_RETURN {
+                let sel = STATE.with(|c| c.borrow().selected);
+                show_properties_index(overlay, sel);
+                return Some(0);
+            }
+            None
+        }
+        WM_SYSCHAR if wparam == 0x0D => Some(0),
         WM_KEYDOWN => {
-            let ctrl = is_ctrl_down();
+            let ctrl = is_key_down(VK_CONTROL);
+            let shift = is_key_down(VK_SHIFT);
             let vk = wparam as u16;
             match vk {
                 v if v == VK_DOWN => {
@@ -839,13 +995,34 @@ fn handle_edit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
                     Some(0)
                 }
                 v if v == VK_RETURN => {
-                    let sel = STATE.with(|c| c.borrow().selected);
-                    launch_index(overlay, sel, ctrl);
+                    let (offline, sel) = STATE.with(|c| {
+                        let s = c.borrow();
+                        (s.everything_offline, s.selected)
+                    });
+                    if offline {
+                        try_start_everything(overlay);
+                    } else {
+                        launch_index(overlay, sel, ctrl);
+                    }
                     Some(0)
                 }
                 v if v == VK_ESCAPE => {
                     hide_overlay(overlay);
                     Some(0)
+                }
+                v if v == b'C' as u16 && ctrl => {
+                    // Ctrl+Shift+C always copies the selected file (CF_HDROP).
+                    // Ctrl+C copies the selected item's path only when no query text is selected.
+                    let (has_hits, sel) = STATE.with(|c| {
+                        let s = c.borrow();
+                        (!s.hits.is_empty(), s.selected)
+                    });
+                    if has_hits && (shift || !edit_has_selection(hwnd)) {
+                        copy_item(overlay, sel, shift);
+                        Some(0)
+                    } else {
+                        None
+                    }
                 }
                 v if v == b'A' as u16 && ctrl => {
                     unsafe { SendMessageW(hwnd, EM_SETSEL, 0, -1) };
@@ -893,6 +1070,7 @@ fn handle_ipc_reply(query_id: u32, bytes: &[u8]) {
                 return null_mut();
             }
             s.everything_offline = false;
+            s.starting_everything = false;
             s.total_items = reply.total_items;
             s.hits = reply.hits;
             s.selected = 0;
@@ -902,6 +1080,7 @@ fn handle_ipc_reply(query_id: u32, bytes: &[u8]) {
             s.hwnd
         });
         if !overlay.is_null() {
+            unsafe { KillTimer(overlay, TIMER_RETRY_EV) };
             resize_to_content(overlay);
         }
     }
@@ -914,8 +1093,6 @@ unsafe extern "system" fn ipc_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_COPYDATA && lparam != 0 {
-        // SAFETY: For `WM_COPYDATA`, Windows guarantees `lparam` points to a valid `COPYDATASTRUCT`
-        // whose `lpData` buffer of `cbData` bytes stays valid for the duration of this call.
         let (qid, slice) = unsafe {
             let cds = &*(lparam as *const COPYDATASTRUCT);
             let slice = if !cds.lpData.is_null() && cds.cbData > 0 {
@@ -955,17 +1132,21 @@ fn paint_overlay(hwnd: HWND) {
             // Resolve real Shell icons for visible rows before borrowing immutable paint resources.
             let mut row_icons = [null_mut(); VISIBLE_ROWS];
             let shown = s.hits.len().min(VISIBLE_ROWS);
-            for (slot, hit) in row_icons.iter_mut().zip(s.hits.iter().skip(s.scroll)).take(shown) {
+            for (slot, hit) in row_icons
+                .iter_mut()
+                .zip(s.hits.iter().skip(s.scroll))
+                .take(shown)
+            {
                 *slot = s.icons.icon_for(&hit.full_path_z, hit.is_folder);
             }
 
-            let canvas = s.backbuffer.canvas(hdc, w, h);
+            let mut canvas = s.backbuffer.canvas(hdc, w, h);
             let fonts = s.fonts.as_ref().unwrap();
             let br = s.brushes.as_ref().unwrap();
             let labels = s.labels.as_ref().unwrap();
 
-            // 1. Background fill
-            canvas.fill_rect(rc, br.bg);
+            // 1. Seed DIB with sentinel alpha + theme RGB so ClearType blends cleanly on Acrylic.
+            canvas.clear_acrylic(pal.bg);
 
             // 2. Search icon (magnifying glass U+E721)
             let bar_h = scale(SEARCH_BAR_HEIGHT, dpi);
@@ -1005,6 +1186,13 @@ fn paint_overlay(hwnd: HWND) {
                 canvas.draw_text(&[0xE711], cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
+            // Track icon positions so we draw 32-bit RGBA Shell icons AFTER `finalize_acrylic_alpha`.
+            let list_top = bar_h + 1 + scale(LIST_PAD_Y, dpi);
+            let row_h = scale(ROW_HEIGHT, dpi);
+            let margin_x = scale(ROW_MARGIN_X, dpi);
+            let icon_sz = scale(ROW_ICON_SIZE, dpi);
+            let mut draw_shell_icons = false;
+
             // 4. Expanded area (divider + status or results + footer)
             if h > bar_h {
                 canvas.fill_rect(
@@ -1019,16 +1207,25 @@ fn paint_overlay(hwnd: HWND) {
 
                 if s.everything_offline {
                     canvas.set_font(fonts.name);
-                    canvas.set_text_color(pal.folder_icon);
+                    canvas.set_text_color(if s.starting_everything {
+                        pal.accent
+                    } else {
+                        pal.folder_icon
+                    });
+                    let msg: &[u16] = if s.starting_everything {
+                        &labels.starting_ev
+                    } else {
+                        &labels.offline
+                    };
                     canvas.draw_text(
-                        &labels.offline,
+                        msg,
                         RECT {
                             left: scale(20, dpi),
                             top: bar_h + 1,
                             right: w - scale(20, dpi),
                             bottom: h,
                         },
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                 } else if s.hits.is_empty() {
                     canvas.set_font(fonts.name);
@@ -1044,13 +1241,11 @@ fn paint_overlay(hwnd: HWND) {
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                 } else {
-                    let list_top = bar_h + 1 + scale(LIST_PAD_Y, dpi);
-                    let row_h = scale(ROW_HEIGHT, dpi);
-                    let margin_x = scale(ROW_MARGIN_X, dpi);
+                    draw_shell_icons = true;
                     let rad = scale(ROW_RADIUS, dpi) * 2;
                     let has_scroll = s.hits.len() > VISIBLE_ROWS;
                     let right_edge = w - margin_x - if has_scroll { scale(8, dpi) } else { 0 };
-                    let icon_sz = scale(ROW_ICON_SIZE, dpi);
+
                     for i in 0..shown {
                         let idx = s.scroll + i;
                         let Some(hit) = s.hits.get(idx) else {
@@ -1086,13 +1281,8 @@ fn paint_overlay(hwnd: HWND) {
                             }
                         }
 
-                        // Real Windows Shell icon (with Segoe Fluent glyph fallback if unavailable)
-                        let hicon = row_icons[i];
-                        if !hicon.is_null() {
-                            let icon_x = margin_x + scale(14, dpi);
-                            let icon_y = top + (row_h - icon_sz) / 2;
-                            canvas.draw_icon(hicon, icon_x, icon_y, icon_sz);
-                        } else {
+                        // Fallback glyph only if Shell icon was null.
+                        if row_icons[i].is_null() {
                             canvas.set_font(fonts.icon_item);
                             canvas.set_text_color(if hit.is_folder {
                                 pal.folder_icon
@@ -1111,9 +1301,30 @@ fn paint_overlay(hwnd: HWND) {
                             );
                         }
 
+                        // Right-aligned size & date metadata (`1,4 MB · 14:20`)
+                        let meta_right = right_edge - scale(14, dpi);
+                        let meta_reserve = if !hit.meta.is_empty() {
+                            canvas.set_font(fonts.path);
+                            let mw = canvas.measure_width(&hit.meta);
+                            canvas.set_text_color(pal.text_muted);
+                            canvas.draw_text(
+                                &hit.meta,
+                                RECT {
+                                    left: meta_right - mw - scale(4, dpi),
+                                    top,
+                                    right: meta_right,
+                                    bottom,
+                                },
+                                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                            mw + scale(16, dpi)
+                        } else {
+                            0
+                        };
+
                         // Filename (multi-span with bold match highlights)
                         let text_left = margin_x + scale(46, dpi);
-                        let text_right = right_edge - scale(14, dpi);
+                        let text_right = (meta_right - meta_reserve).max(text_left + scale(80, dpi));
                         let name_top = top + scale(7, dpi);
                         let name_bottom = top + scale(28, dpi);
                         let mut cur_x = text_left;
@@ -1186,7 +1397,7 @@ fn paint_overlay(hwnd: HWND) {
                         );
                     }
 
-                    // Footer divider + footer bar
+                    // Footer divider + footer bar (with optional clipboard toast)
                     let footer_top = h - scale(FOOTER_HEIGHT, dpi);
                     canvas.fill_rect(
                         RECT {
@@ -1198,9 +1409,14 @@ fn paint_overlay(hwnd: HWND) {
                         br.divider,
                     );
                     canvas.set_font(fonts.footer);
-                    canvas.set_text_color(pal.text_muted);
+                    let (left_text, left_color): (&[u16], COLORREF) = match s.toast {
+                        ToastKind::PathCopied => (&labels.toast_path, pal.accent),
+                        ToastKind::FileCopied => (&labels.toast_file, pal.accent),
+                        ToastKind::None => (&s.footer_w, pal.text_muted),
+                    };
+                    canvas.set_text_color(left_color);
                     canvas.draw_text(
-                        &s.footer_w,
+                        left_text,
                         RECT {
                             left: scale(18, dpi),
                             top: footer_top + 1,
@@ -1209,6 +1425,7 @@ fn paint_overlay(hwnd: HWND) {
                         },
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
+                    canvas.set_text_color(pal.text_muted);
                     canvas.draw_text(
                         &labels.hints,
                         RECT {
@@ -1223,11 +1440,28 @@ fn paint_overlay(hwnd: HWND) {
             }
 
             canvas.stroke_rect(w, h, br.border_pen);
+
+            // 5. Finalize alpha channel so Windows 11 Acrylic shows through untouched pixels
+            //    while all GDI text/shapes stay 100% opaque.
+            canvas.finalize_acrylic_alpha();
+
+            // 6. Draw 32-bit RGBA Shell icons AFTER alpha finalization so they blend smoothly.
+            if draw_shell_icons {
+                let icon_x = margin_x + scale(14, dpi);
+                for (i, &hicon) in row_icons.iter().take(shown).enumerate() {
+                    if !hicon.is_null() {
+                        let top = list_top + (i as i32) * row_h;
+                        let icon_y = top + (row_h - icon_sz) / 2;
+                        canvas.draw_icon(hicon, icon_x, icon_y, icon_sz);
+                    }
+                }
+            }
+
             canvas.blit_to(hdc, w, h);
         });
     }
 
-    unsafe { EndPaint(hwnd, &ps) };
+    unsafe { EndPaint(hwnd, &mut ps) };
 }
 
 fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -1236,10 +1470,11 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             let edit_cls = to_wide("EDIT");
             let empty = to_wide("");
             let cue = to_wide("Cerca fitxers amb Everything...");
+            let bg_key = STATE.with(|c| c.borrow().palette.bg);
             let edit = unsafe {
                 let hinst = GetModuleHandleW(null()) as HINSTANCE;
                 let edit = CreateWindowExW(
-                    0,
+                    WS_EX_LAYERED,
                     edit_cls.as_ptr(),
                     empty.as_ptr(),
                     WS_CHILD | WS_VISIBLE | ES_LEFT as u32 | ES_AUTOHSCROLL as u32,
@@ -1252,6 +1487,8 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                     hinst,
                     null_mut(),
                 );
+                // Make EDIT's background transparent so Windows 11 Acrylic shows through cleanly.
+                SetLayeredWindowAttributes(edit, bg_key, 0, LWA_COLORKEY);
                 SetWindowSubclass(edit, Some(edit_subclass_proc), 1, 0);
                 SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 edit
@@ -1294,6 +1531,40 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_APP_TOGGLE => {
             toggle_overlay(hwnd);
+            Some(0)
+        }
+        WM_TIMER => {
+            if wparam == TIMER_TOAST {
+                unsafe { KillTimer(hwnd, TIMER_TOAST) };
+                STATE.with(|c| c.borrow_mut().toast = ToastKind::None);
+                invalidate(hwnd);
+            } else if wparam == TIMER_RETRY_EV {
+                let online = IPC_CLIENT.with(|c| c.borrow_mut().is_everything_online());
+                if online {
+                    unsafe { KillTimer(hwnd, TIMER_RETRY_EV) };
+                    STATE.with(|c| {
+                        let mut s = c.borrow_mut();
+                        s.starting_everything = false;
+                        s.everything_offline = false;
+                    });
+                    send_current_query(hwnd);
+                } else {
+                    let done = STATE.with(|c| {
+                        let mut s = c.borrow_mut();
+                        s.ev_retries_left = s.ev_retries_left.saturating_sub(1);
+                        if s.ev_retries_left == 0 {
+                            s.starting_everything = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if done {
+                        unsafe { KillTimer(hwnd, TIMER_RETRY_EV) };
+                        invalidate(hwnd);
+                    }
+                }
+            }
             Some(0)
         }
         WM_ACTIVATE => {
@@ -1385,11 +1656,13 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             let rc = client_rect(hwnd);
             let w = rc.right - rc.left;
 
-            let (clicked_clear, clicked_row, edit_hwnd) = STATE.with(|cell| {
+            let (clicked_clear, clicked_offline, clicked_row, edit_hwnd) = STATE.with(|cell| {
                 let s = cell.borrow();
                 let clear = !s.query_w.is_empty() && pt_in_rect(x, y, clear_button_rect(w, s.dpi));
+                let bar_h = scale(SEARCH_BAR_HEIGHT, s.dpi);
+                let offline_hit = s.everything_offline && y > bar_h;
                 let row = hit_test_row(y, s.dpi, s.scroll, s.hits.len());
-                (clear, row, s.edit_hwnd)
+                (clear, offline_hit, row, s.edit_hwnd)
             });
 
             if clicked_clear {
@@ -1397,8 +1670,13 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                 if !edit_hwnd.is_null() {
                     unsafe { SetFocus(edit_hwnd) };
                 }
+            } else if clicked_offline {
+                try_start_everything(hwnd);
+                if !edit_hwnd.is_null() {
+                    unsafe { SetFocus(edit_hwnd) };
+                }
             } else if let Some(idx) = clicked_row {
-                launch_index(hwnd, idx, is_ctrl_down());
+                launch_index(hwnd, idx, is_key_down(VK_CONTROL));
             } else if !edit_hwnd.is_null() {
                 unsafe { SetFocus(edit_hwnd) };
             }
@@ -1425,7 +1703,10 @@ fn handle_overlay_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             Some(0)
         }
         WM_DESTROY => {
-            // `Fonts`, `Brushes`, and `BackBuffer` are freed automatically via `Drop`.
+            unsafe {
+                KillTimer(hwnd, TIMER_TOAST);
+                KillTimer(hwnd, TIMER_RETRY_EV);
+            }
             STATE.with(|cell| {
                 let mut s = cell.borrow_mut();
                 s.backbuffer.release();

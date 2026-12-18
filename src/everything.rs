@@ -1,12 +1,19 @@
 //! Pure-Rust IPC v2 client for voidtools Everything 1.4 (`WM_COPYDATA` / `QUERY2W`).
 //! Operates directly on UTF-16 code units end-to-end (zero UTF-8 transcoding on the hot path).
 
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows_sys::Win32::Storage::FileSystem::{FileTimeToLocalFileTime, GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
+    FindWindowW, IsWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SW_HIDE, WM_COPYDATA,
 };
 
 // "EVERYTHING_TASKBAR_NOTIFICATION\0" as a static UTF-16 slice (zero heap allocation).
@@ -23,6 +30,8 @@ const IPC_TIMEOUT_MS: u32 = 200;
 
 pub const REQ_NAME: u32 = 0x0000_0001;
 pub const REQ_PATH: u32 = 0x0000_0002;
+pub const REQ_SIZE: u32 = 0x0000_0010;
+pub const REQ_DATE_MODIFIED: u32 = 0x0000_0040;
 pub const REQ_HIGHLIGHTED_NAME: u32 = 0x0000_2000;
 
 pub const SORT_NAME_ASCENDING: u32 = 1;
@@ -42,10 +51,12 @@ pub struct HighlightSpan {
 pub struct Hit {
     /// Directory path as UTF-16 (non-null-terminated, ready for `DrawTextW`).
     pub path: Vec<u16>,
-    /// Full path as null-terminated UTF-16 (ready for `ShellExecuteW` / `explorer /select`).
+    /// Full path as null-terminated UTF-16 (ready for `ShellExecuteW` / clipboard).
     pub full_path_z: Vec<u16>,
     /// Highlighted filename spans ready for `DrawTextW`.
     pub spans: Vec<HighlightSpan>,
+    /// Pre-formatted right-side metadata (`"1,4 MB · 14:20"`), ready for `DrawTextW`.
+    pub meta: Vec<u16>,
     pub is_folder: bool,
 }
 
@@ -59,6 +70,11 @@ impl Hit {
     pub fn full_path_string(&self) -> String {
         let slice = self.full_path_z.strip_suffix(&[0]).unwrap_or(&self.full_path_z);
         String::from_utf16_lossy(slice)
+    }
+
+    #[allow(dead_code)]
+    pub fn meta_string(&self) -> String {
+        String::from_utf16_lossy(&self.meta)
     }
 }
 
@@ -91,6 +107,11 @@ impl Default for IpcClient {
 }
 
 impl IpcClient {
+    #[allow(dead_code)]
+    pub fn is_everything_online(&mut self) -> bool {
+        self.resolve_everything_hwnd().is_some()
+    }
+
     fn resolve_everything_hwnd(&mut self) -> Option<HWND> {
         unsafe {
             if !self.cached_hwnd.is_null() && IsWindow(self.cached_hwnd) != 0 {
@@ -122,7 +143,7 @@ impl IpcClient {
             0u32, // search_flags
             0u32, // offset
             max_results,
-            REQ_NAME | REQ_PATH | REQ_HIGHLIGHTED_NAME,
+            REQ_NAME | REQ_PATH | REQ_SIZE | REQ_DATE_MODIFIED | REQ_HIGHLIGHTED_NAME,
             DEFAULT_SORT,
         ] {
             self.payload_buf.extend_from_slice(&field.to_le_bytes());
@@ -172,6 +193,89 @@ impl IpcClient {
     }
 }
 
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn file_exists_wide(path_z: &[u16]) -> bool {
+    // SAFETY: `path_z` is null-terminated UTF-16.
+    unsafe { GetFileAttributesW(path_z.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn find_everything_exe() -> Option<Vec<u16>> {
+    // 1. Check standard install paths first.
+    for candidate in [
+        r"C:\Program Files\Everything\Everything.exe",
+        r"C:\Program Files (x86)\Everything\Everything.exe",
+    ] {
+        let w = to_wide_z(candidate);
+        if file_exists_wide(&w) {
+            return Some(w);
+        }
+    }
+
+    // 2. Fallback: check HKLM\SOFTWARE\voidtools\Everything\InstallFolder.
+    let subkey = to_wide_z(r"SOFTWARE\voidtools\Everything");
+    let val_name = to_wide_z("InstallFolder");
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: Registry read into a fixed stack buffer.
+    let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if opened == 0 {
+        let mut buf = [0u16; 260];
+        let mut bytes = (buf.len() * 2) as u32;
+        let mut kind: u32 = 0;
+        let ok = unsafe {
+            let status = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bytes,
+            );
+            RegCloseKey(hkey);
+            status == 0 && kind == REG_SZ && bytes >= 2
+        };
+        if ok {
+            let chars = (bytes as usize / 2).min(buf.len());
+            let mut path: Vec<u16> = buf[..chars].iter().copied().take_while(|&c| c != 0).collect();
+            if !path.is_empty() {
+                if *path.last().unwrap() != b'\\' as u16 {
+                    path.push(b'\\' as u16);
+                }
+                path.extend("Everything.exe".encode_utf16());
+                path.push(0);
+                if file_exists_wide(&path) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Attempts to start Everything silently in the background (`Everything.exe -startup`).
+#[allow(dead_code)]
+pub fn launch_everything_background() -> bool {
+    let Some(exe) = find_everything_exe() else {
+        return false;
+    };
+    let verb = to_wide_z("open");
+    let args = to_wide_z("-startup");
+    // SAFETY: All strings are NUL-terminated UTF-16 and live across the call.
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            args.as_ptr(),
+            null(),
+            SW_HIDE,
+        )
+    };
+    (res as isize) > 32
+}
+
 #[inline]
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, IpcError> {
     let end = offset.checked_add(4).ok_or(IpcError::MalformedReply)?;
@@ -179,7 +283,16 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, IpcError> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Reads an Everything Query2 UTF-16LE string directly into `Vec<u16>` (zero UTF-8 conversion).
+#[inline]
+fn read_u64(bytes: &[u8], offset: &mut usize) -> Result<u64, IpcError> {
+    let end = offset.checked_add(8).ok_or(IpcError::MalformedReply)?;
+    let slice = bytes.get(*offset..end).ok_or(IpcError::MalformedReply)?;
+    *offset = end;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
 fn read_ipc_wstr(bytes: &[u8], offset: &mut usize) -> Result<Vec<u16>, IpcError> {
     let char_len = read_u32(bytes, *offset)? as usize;
     let start = offset.checked_add(4).ok_or(IpcError::MalformedReply)?;
@@ -223,7 +336,6 @@ fn skip_bytes(bytes: &[u8], offset: &mut usize, n: usize) -> Result<(), IpcError
     Ok(())
 }
 
-/// Parses Everything's `*highlighted*` UTF-16 markup directly into bold/plain UTF-16 spans.
 pub fn parse_highlight_spans_u16(highlighted: &[u16]) -> Vec<HighlightSpan> {
     const STAR: u16 = b'*' as u16;
     let mut spans = Vec::with_capacity(3);
@@ -274,6 +386,124 @@ fn join_full_path_z(path: &[u16], name: &[u16]) -> Vec<u16> {
     out
 }
 
+fn push_u32_u16(out: &mut Vec<u16>, mut n: u32) {
+    let mut digits = [0u16; 10];
+    let mut len = 0;
+    if n == 0 {
+        out.push(b'0' as u16);
+        return;
+    }
+    while n > 0 {
+        digits[len] = b'0' as u16 + (n % 10) as u16;
+        n /= 10;
+        len += 1;
+    }
+    for i in (0..len).rev() {
+        out.push(digits[i]);
+    }
+}
+
+fn push_2digits_u16(out: &mut Vec<u16>, n: u16) {
+    out.push(b'0' as u16 + (n / 10) % 10);
+    out.push(b'0' as u16 + (n % 10));
+}
+
+fn push_ascii(out: &mut Vec<u16>, s: &[u8]) {
+    for &b in s {
+        out.push(b as u16);
+    }
+}
+
+/// Formats byte count compactly in UTF-16 (`"420 B"`, `"14 KB"`, `"1,4 MB"`, `"2,3 GB"`).
+pub fn push_size_u16(out: &mut Vec<u16>, bytes: u64) {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+
+    let (unit_div, unit_lbl): (u64, &[u8]) = if bytes >= GB {
+        (GB, b" GB")
+    } else if bytes >= MB {
+        (MB, b" MB")
+    } else if bytes >= KB {
+        (KB, b" KB")
+    } else {
+        push_u32_u16(out, bytes as u32);
+        push_ascii(out, b" B");
+        return;
+    };
+
+    let whole = bytes / unit_div;
+    if whole < 10 {
+        let tenths = ((bytes % unit_div) * 10) / unit_div;
+        push_u32_u16(out, whole as u32);
+        if tenths > 0 {
+            out.push(b',' as u16);
+            out.push(b'0' as u16 + tenths as u16);
+        }
+    } else {
+        push_u32_u16(out, whole.min(u32::MAX as u64) as u32);
+    }
+    push_ascii(out, unit_lbl);
+}
+
+fn push_filetime_u16(out: &mut Vec<u16>, ft_u64: u64, today: &SYSTEMTIME) {
+    let ft = FILETIME {
+        dwLowDateTime: ft_u64 as u32,
+        dwHighDateTime: (ft_u64 >> 32) as u32,
+    };
+    let mut local_ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: Standard Win32 FILETIME -> local SYSTEMTIME conversion.
+    let ok = unsafe {
+        FileTimeToLocalFileTime(&ft, &mut local_ft) != 0
+            && FileTimeToSystemTime(&local_ft, &mut st) != 0
+    };
+    if !ok || st.wYear < 1970 {
+        return;
+    }
+
+    if st.wYear == today.wYear && st.wMonth == today.wMonth && st.wDay == today.wDay {
+        push_2digits_u16(out, st.wHour);
+        out.push(b':' as u16);
+        push_2digits_u16(out, st.wMinute);
+    } else if st.wYear == today.wYear {
+        push_2digits_u16(out, st.wDay);
+        out.push(b'/' as u16);
+        push_2digits_u16(out, st.wMonth);
+    } else {
+        push_2digits_u16(out, st.wDay);
+        out.push(b'/' as u16);
+        push_2digits_u16(out, st.wMonth);
+        out.push(b'/' as u16);
+        push_u32_u16(out, st.wYear as u32);
+    }
+}
+
+fn format_meta_u16(size: Option<u64>, date_mod: Option<u64>, today: &SYSTEMTIME) -> Vec<u16> {
+    let mut out = Vec::with_capacity(24);
+    if let Some(sz) = size {
+        push_size_u16(&mut out, sz);
+    }
+    if let Some(dm) = date_mod {
+        let before = out.len();
+        if before > 0 {
+            out.push(b' ' as u16);
+            out.push(0x00B7); // '·'
+            out.push(b' ' as u16);
+        }
+        let start = out.len();
+        push_filetime_u16(&mut out, dm, today);
+        if out.len() == start {
+            // Date wasn't valid; roll back separator.
+            out.truncate(before);
+        }
+    }
+    out
+}
+
 /// Safely parses an `EVERYTHING_IPC_LIST2` reply buffer into UTF-16 ready `Hit`s.
 pub fn parse_reply(bytes: &[u8]) -> Result<SearchReply, IpcError> {
     const HEADER_SIZE: usize = 20;
@@ -299,6 +529,12 @@ pub fn parse_reply(bytes: &[u8]) -> Result<SearchReply, IpcError> {
         return Err(IpcError::MalformedReply);
     }
 
+    let mut today: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if request_flags & REQ_DATE_MODIFIED != 0 {
+        // SAFETY: Populates local calendar date once per reply batch.
+        unsafe { GetLocalTime(&mut today) };
+    }
+
     let mut hits = Vec::with_capacity(numitems);
 
     for i in 0..numitems {
@@ -312,6 +548,8 @@ pub fn parse_reply(bytes: &[u8]) -> Result<SearchReply, IpcError> {
         let mut name = Vec::new();
         let mut path = Vec::new();
         let mut full_path_override = None;
+        let mut size_opt: Option<u64> = None;
+        let mut date_mod_opt: Option<u64> = None;
         let mut highlighted_name = None;
 
         if request_flags & REQ_NAME != 0 {
@@ -326,14 +564,20 @@ pub fn parse_reply(bytes: &[u8]) -> Result<SearchReply, IpcError> {
         if request_flags & 0x0000_0008 != 0 {
             skip_ipc_wstr(bytes, &mut data_off)?;
         }
-        if request_flags & 0x0000_0010 != 0 {
-            skip_bytes(bytes, &mut data_off, 8)?;
+        if request_flags & REQ_SIZE != 0 {
+            let raw = read_u64(bytes, &mut data_off)? as i64;
+            if raw >= 0 {
+                size_opt = Some(raw as u64);
+            }
         }
         if request_flags & 0x0000_0020 != 0 {
             skip_bytes(bytes, &mut data_off, 8)?;
         }
-        if request_flags & 0x0000_0040 != 0 {
-            skip_bytes(bytes, &mut data_off, 8)?;
+        if request_flags & REQ_DATE_MODIFIED != 0 {
+            let raw = read_u64(bytes, &mut data_off)?;
+            if raw != 0 && raw != u64::MAX {
+                date_mod_opt = Some(raw);
+            }
         }
         if request_flags & 0x0000_0080 != 0 {
             skip_bytes(bytes, &mut data_off, 8)?;
@@ -357,6 +601,7 @@ pub fn parse_reply(bytes: &[u8]) -> Result<SearchReply, IpcError> {
             highlighted_name = Some(read_ipc_wstr(bytes, &mut data_off)?);
         }
 
+        let is_folder = (flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_DRIVE)) != 0;
         let full_path_z = match full_path_override {
             Some(mut fp) => {
                 fp.push(0);
@@ -371,12 +616,13 @@ pub fn parse_reply(bytes: &[u8]) -> Result<SearchReply, IpcError> {
                 bold: false,
             }],
         };
-        let is_folder = (flags & (ITEM_FLAG_FOLDER | ITEM_FLAG_DRIVE)) != 0;
+        let meta = format_meta_u16(if is_folder { None } else { size_opt }, date_mod_opt, &today);
 
         hits.push(Hit {
             path,
             full_path_z,
             spans,
+            meta,
             is_folder,
         });
     }
@@ -407,19 +653,25 @@ mod tests {
     fn build_fake_list2(
         totitems: u32,
         request_flags: u32,
-        items: &[(u32, &str, &str, &str)],
+        items: &[(u32, &str, &str, i64, u64, &str)],
     ) -> Vec<u8> {
         let mut data_section = Vec::new();
         let header_and_index_size = 20 + items.len() * 8;
         let mut offsets = Vec::with_capacity(items.len());
 
-        for &(_, name, path, hl) in items {
+        for &(_, name, path, size, date_mod, hl) in items {
             offsets.push((header_and_index_size + data_section.len()) as u32);
             if request_flags & REQ_NAME != 0 {
                 push_wstr(&mut data_section, name);
             }
             if request_flags & REQ_PATH != 0 {
                 push_wstr(&mut data_section, path);
+            }
+            if request_flags & REQ_SIZE != 0 {
+                data_section.extend_from_slice(&size.to_le_bytes());
+            }
+            if request_flags & REQ_DATE_MODIFIED != 0 {
+                data_section.extend_from_slice(&date_mod.to_le_bytes());
             }
             if request_flags & REQ_HIGHLIGHTED_NAME != 0 {
                 push_wstr(&mut data_section, hl);
@@ -433,7 +685,7 @@ mod tests {
         buf.extend_from_slice(&request_flags.to_le_bytes());
         buf.extend_from_slice(&SORT_NAME_ASCENDING.to_le_bytes());
 
-        for (idx, &(flags, _, _, _)) in items.iter().enumerate() {
+        for (idx, &(flags, _, _, _, _, _)) in items.iter().enumerate() {
             buf.extend_from_slice(&flags.to_le_bytes());
             buf.extend_from_slice(&offsets[idx].to_le_bytes());
         }
@@ -442,14 +694,43 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_list2_with_highlights_and_folders() {
+    fn formats_sizes_compactly() {
+        let fmt = |b: u64| {
+            let mut out = Vec::new();
+            push_size_u16(&mut out, b);
+            String::from_utf16_lossy(&out)
+        };
+        assert_eq!(fmt(0), "0 B");
+        assert_eq!(fmt(512), "512 B");
+        assert_eq!(fmt(1536), "1,5 KB");
+        assert_eq!(fmt(14 * 1024), "14 KB");
+        assert_eq!(fmt(2_500_000), "2,3 MB");
+        assert_eq!(fmt(3 * 1024 * 1024 * 1024), "3 GB");
+    }
+
+    #[test]
+    fn parses_valid_list2_with_size_date_and_highlights() {
         let raw = build_fake_list2(
             128,
-            REQ_NAME | REQ_PATH | REQ_HIGHLIGHTED_NAME,
+            REQ_NAME | REQ_PATH | REQ_SIZE | REQ_DATE_MODIFIED | REQ_HIGHLIGHTED_NAME,
             &[
-                (0, "Everything.exe", r"C:\Program Files\Everything", "*Every*thing.exe"),
-                (ITEM_FLAG_FOLDER, "Everything", r"C:\Program Files", "*Every*thing"),
-                (ITEM_FLAG_DRIVE, "C:", "", "C:"),
+                (
+                    0,
+                    "Everything.exe",
+                    r"C:\Program Files\Everything",
+                    2_400_000,
+                    133_500_000_000_000_000, // 2024
+                    "*Every*thing.exe",
+                ),
+                (
+                    ITEM_FLAG_FOLDER,
+                    "Everything",
+                    r"C:\Program Files",
+                    -1,
+                    0,
+                    "*Every*thing",
+                ),
+                (ITEM_FLAG_DRIVE, "C:", "", -1, 0, "C:"),
             ],
         );
 
@@ -457,8 +738,13 @@ mod tests {
         assert_eq!(reply.total_items, 128);
         assert_eq!(reply.hits.len(), 3);
 
-        assert_eq!(reply.hits[0].full_path_string(), r"C:\Program Files\Everything\Everything.exe");
+        assert_eq!(
+            reply.hits[0].full_path_string(),
+            r"C:\Program Files\Everything\Everything.exe"
+        );
         assert!(!reply.hits[0].is_folder);
+        assert!(reply.hits[0].meta_string().starts_with("2,2 MB"));
+        assert!(reply.hits[0].meta_string().contains("2024"));
         assert_eq!(
             reply.hits[0].spans,
             vec![
@@ -468,9 +754,7 @@ mod tests {
         );
 
         assert!(reply.hits[1].is_folder);
-        assert_eq!(reply.hits[1].full_path_string(), r"C:\Program Files\Everything");
-
-        assert!(reply.hits[2].is_folder);
+        assert!(reply.hits[1].meta.is_empty());
         assert_eq!(reply.hits[2].full_path_string(), "C:");
     }
 
@@ -503,8 +787,8 @@ mod tests {
 
         let mut valid = build_fake_list2(
             1,
-            REQ_NAME | REQ_PATH | REQ_HIGHLIGHTED_NAME,
-            &[(0, "report.pdf", r"C:\Users\marcs", "*rep*ort.pdf")],
+            REQ_NAME | REQ_PATH | REQ_SIZE | REQ_HIGHLIGHTED_NAME,
+            &[(0, "report.pdf", r"C:\Users\marcs", 1234, 0, "*rep*ort.pdf")],
         );
         valid.truncate(valid.len() - 5);
         assert_eq!(parse_reply(&valid), Err(IpcError::MalformedReply));

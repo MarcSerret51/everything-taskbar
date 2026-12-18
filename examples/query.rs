@@ -129,7 +129,14 @@ fn main() {
                         if s.bold { format!("[{t}]") } else { t }
                     })
                     .collect();
-                println!("  {:2}. {} {}  ({})", i + 1, kind, hl, hit.path_string());
+                println!(
+                    "  {:2}. {} {}  ({})  [{}]",
+                    i + 1,
+                    kind,
+                    hl,
+                    hit.path_string(),
+                    hit.meta_string()
+                );
             }
         }
         None => {

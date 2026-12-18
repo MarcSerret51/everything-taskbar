@@ -1,15 +1,17 @@
-//! Safe RAII wrappers (`Drop`) and minimal drawing helpers over Win32 GDI handles.
-//! Keeps all GDI FFI `unsafe` isolated here so `overlay.rs` stays safe and leak-free.
+//! Safe RAII wrappers (`Drop`) and 32-bit DIB drawing helpers over Win32 GDI handles.
+//! Uses a top-down 32-bit BGRA `CreateDIBSection` so Windows 11 Acrylic (`DWMSBT_TRANSIENTWINDOW`)
+//! composites cleanly behind GDI text and real 32-bit RGBA Shell icons in both Dark & Light modes.
 
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, FillRect, GetStockObject, GetTextExtentPoint32W, Rectangle,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH,
-    HDC, HFONT, HPEN, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, GetStockObject, GetTextExtentPoint32W,
+    Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HPEN, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RGBQUAD, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
@@ -18,6 +20,15 @@ use crate::theme::Palette;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Converts a Win32 `COLORREF` (`0x00BBGGRR`) to a 32-bit BGRA pixel (`0xAARRGGBB`).
+#[inline]
+fn colorref_to_bgra(c: COLORREF, alpha: u8) -> u32 {
+    let r = c & 0xFF;
+    let g = (c >> 8) & 0xFF;
+    let b = (c >> 16) & 0xFF;
+    ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
 }
 
 /// Owned set of DPI-scaled GDI fonts; automatically freed on `Drop`.
@@ -82,7 +93,6 @@ impl Drop for Fonts {
             self.footer,
         ] {
             if !f.is_null() {
-                // SAFETY: Each handle was created by `CreateFontW` and is owned exclusively by `self`.
                 unsafe { DeleteObject(f as _) };
             }
         }
@@ -103,7 +113,6 @@ pub struct Brushes {
 
 impl Brushes {
     pub fn create(p: Palette) -> Self {
-        // SAFETY: Pure GDI object creation with valid color/style constants.
         unsafe {
             Self {
                 bg: CreateSolidBrush(p.bg),
@@ -132,17 +141,17 @@ impl Drop for Brushes {
             self.null_pen as _,
         ] {
             if !obj.is_null() {
-                // SAFETY: Each GDI object was created in `Brushes::create` and is owned by `self`.
                 unsafe { DeleteObject(obj) };
             }
         }
     }
 }
 
-/// Reusable off-screen GDI surface; automatically freed on `Drop` or `release()`.
+/// Reusable 32-bit BGRA DIB backbuffer; freed immediately when the overlay hides.
 pub struct BackBuffer {
     dc: HDC,
     bmp: HBITMAP,
+    bits: *mut u32,
     w: i32,
     h: i32,
 }
@@ -152,6 +161,7 @@ impl Default for BackBuffer {
         Self {
             dc: null_mut(),
             bmp: null_mut(),
+            bits: null_mut(),
             w: 0,
             h: 0,
         }
@@ -159,8 +169,9 @@ impl Default for BackBuffer {
 }
 
 impl BackBuffer {
-    pub fn canvas(&mut self, screen_dc: HDC, w: i32, h: i32) -> Canvas {
-        // SAFETY: `screen_dc` is a valid device context from `BeginPaint`.
+    pub fn canvas(&mut self, screen_dc: HDC, w: i32, h: i32) -> Canvas<'_> {
+        // SAFETY: `screen_dc` is a valid paint DC; `CreateDIBSection` allocates `w * h` BGRA pixels
+        // whose lifetime is tied to `self.bmp` (never outlives `&mut self`).
         unsafe {
             if self.dc.is_null() {
                 self.dc = CreateCompatibleDC(screen_dc);
@@ -168,19 +179,60 @@ impl BackBuffer {
             if self.bmp.is_null() || self.w != w || self.h != h {
                 if !self.bmp.is_null() {
                     DeleteObject(self.bmp as _);
+                    self.bmp = null_mut();
+                    self.bits = null_mut();
                 }
-                self.bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h, // top-down DIB
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [RGBQUAD {
+                        rgbBlue: 0,
+                        rgbGreen: 0,
+                        rgbRed: 0,
+                        rgbReserved: 0,
+                    }],
+                };
+                let mut raw_bits: *mut core::ffi::c_void = null_mut();
+                self.bmp = CreateDIBSection(
+                    self.dc,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut raw_bits,
+                    null_mut(),
+                    0,
+                );
+                self.bits = raw_bits as *mut u32;
                 SelectObject(self.dc, self.bmp as _);
                 self.w = w;
                 self.h = h;
             }
             SetBkMode(self.dc, TRANSPARENT as i32);
         }
-        Canvas { dc: self.dc }
+        let len = if self.bits.is_null() {
+            0
+        } else {
+            (self.w as usize).saturating_mul(self.h as usize)
+        };
+        Canvas {
+            dc: self.dc,
+            bits: self.bits,
+            len,
+            _lifetime: std::marker::PhantomData,
+        }
     }
 
     pub fn release(&mut self) {
-        // SAFETY: Handles are exclusively owned by `self` and nulled after release.
         unsafe {
             if !self.bmp.is_null() {
                 DeleteObject(self.bmp as _);
@@ -191,6 +243,7 @@ impl BackBuffer {
                 self.dc = null_mut();
             }
         }
+        self.bits = null_mut();
         self.w = 0;
         self.h = 0;
     }
@@ -202,19 +255,61 @@ impl Drop for BackBuffer {
     }
 }
 
-/// Safe drawing operations targeting a valid `BackBuffer` device context.
-pub struct Canvas {
+/// Safe drawing operations targeting an active `BackBuffer`.
+pub struct Canvas<'a> {
     dc: HDC,
+    bits: *mut u32,
+    len: usize,
+    _lifetime: std::marker::PhantomData<&'a mut BackBuffer>,
 }
 
-impl Canvas {
+impl Canvas<'_> {
+    /// Seeds the DIB with the theme background RGB and sentinel alpha `0x01`.
+    /// ClearType text drawn afterward blends against the exact theme color while clearing
+    /// alpha to `0x00`, letting `finalize_acrylic_alpha` separate untouched Acrylic backdrop
+    /// pixels (`0x01 -> transparent`) from painted UI pixels (`0x00 -> opaque`).
+    pub fn clear_acrylic(&mut self, theme_bg: COLORREF) {
+        if self.bits.is_null() || self.len == 0 {
+            return;
+        }
+        let sentinel = colorref_to_bgra(theme_bg, 0x01);
+        // SAFETY: `self.bits` points to `self.len` valid `u32` pixels in the DIBSection.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
+        pixels.fill(sentinel);
+    }
+
+    /// Converts sentinel background pixels (`alpha == 0x01`) to fully transparent (`0x00000000`)
+    /// so Windows 11 Acrylic shines through, and promotes GDI-painted pixels (`alpha == 0x00`)
+    /// to fully opaque (`0xFF`). Call this BEFORE `draw_icon` so 32-bit RGBA icons blend natively.
+    pub fn finalize_acrylic_alpha(&mut self) {
+        if self.bits.is_null() || self.len == 0 {
+            return;
+        }
+        unsafe { GdiFlush() };
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
+        for px in pixels.iter_mut() {
+            if (*px >> 24) == 0x01 {
+                *px = 0;
+            } else {
+                *px |= 0xFF00_0000;
+            }
+        }
+    }
+
     pub fn fill_rect(&self, rc: RECT, brush: HBRUSH) {
-        // SAFETY: `self.dc` is an active memory DC and `brush` is a valid GDI brush.
         unsafe { FillRect(self.dc, &rc, brush) };
     }
 
-    pub fn fill_round_rect(&self, left: i32, top: i32, right: i32, bottom: i32, radius: i32, brush: HBRUSH, null_pen: HPEN) {
-        // SAFETY: Restores previous pen/brush immediately after drawing.
+    pub fn fill_round_rect(
+        &self,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        radius: i32,
+        brush: HBRUSH,
+        null_pen: HPEN,
+    ) {
         unsafe {
             let op = SelectObject(self.dc, null_pen as _);
             let ob = SelectObject(self.dc, brush as _);
@@ -225,7 +320,6 @@ impl Canvas {
     }
 
     pub fn stroke_rect(&self, w: i32, h: i32, pen: HPEN) {
-        // SAFETY: Uses stock `NULL_BRUSH` and restores previous GDI selections.
         unsafe {
             let op = SelectObject(self.dc, pen as _);
             let ob = SelectObject(self.dc, GetStockObject(NULL_BRUSH as i32));
@@ -236,12 +330,10 @@ impl Canvas {
     }
 
     pub fn set_font(&self, font: HFONT) {
-        // SAFETY: `font` is a valid GDI font handle owned by `Fonts`.
         unsafe { SelectObject(self.dc, font as _) };
     }
 
     pub fn set_text_color(&self, color: COLORREF) {
-        // SAFETY: `self.dc` is valid.
         unsafe { SetTextColor(self.dc, color) };
     }
 
@@ -249,7 +341,6 @@ impl Canvas {
         if text.is_empty() {
             return;
         }
-        // SAFETY: Passing explicit length `text.len()`, so no NUL terminator is required.
         unsafe { DrawTextW(self.dc, text.as_ptr(), text.len() as i32, &mut rc, flags) };
     }
 
@@ -258,7 +349,6 @@ impl Canvas {
             return 0;
         }
         let mut sz = SIZE { cx: 0, cy: 0 };
-        // SAFETY: Passing explicit length `text.len()` and valid output `SIZE`.
         unsafe { GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len() as i32, &mut sz) };
         sz.cx
     }
@@ -267,12 +357,11 @@ impl Canvas {
         if icon.is_null() || size <= 0 {
             return;
         }
-        // SAFETY: `self.dc` is an active memory DC and `icon` is a valid `HICON` from `IconCache`.
         unsafe { DrawIconEx(self.dc, x, y, icon, size, size, 0, null_mut(), DI_NORMAL) };
     }
 
     pub fn blit_to(&self, dst_dc: HDC, w: i32, h: i32) {
-        // SAFETY: `dst_dc` is the window paint DC and `self.dc` holds the `(w, h)` bitmap.
+        let _ = null::<u8>();
         unsafe { BitBlt(dst_dc, 0, 0, w, h, self.dc, 0, 0, SRCCOPY) };
     }
 }

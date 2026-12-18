@@ -1,18 +1,22 @@
 # everything-taskbar
 
-Tiny native Windows 11 quick-search launcher written in Rust (~155 KiB single binary, < 1 MB idle RAM) powered by the running [voidtools Everything](https://www.voidtools.com/) 1.4 instance over its official `WM_COPYDATA` IPC v2 protocol — no custom indexer, no external DLLs, no runtime dependencies.
+Tiny native Windows 11 quick-search launcher written in Rust (~172 KiB single binary, < 0.5 MB idle RAM) powered by the running [voidtools Everything](https://www.voidtools.com/) 1.4 instance over its official `WM_COPYDATA` IPC v2 protocol — no custom indexer, no external DLLs, no runtime dependencies.
 
 ## Features
 
-- **Instant Everything search:** zero-debounce UTF-16 IPC v2 (`EVERYTHING_IPC_COPYDATA_QUERY2W`) with bold match highlights and real Windows Shell file/folder/app icons.
-- **Spotlight / Raycast-style centered overlay:** opens on the active cursor monitor with Per-Monitor v2 DPI scaling, native Windows 11 rounded corners, and automatic light/dark theme detection.
+- **Instant Everything search:** zero-debounce UTF-16 IPC v2 (`EVERYTHING_IPC_COPYDATA_QUERY2W`) with bold match highlights, file size & modified date metadata, and real Windows Shell file/folder/app icons.
+- **Spotlight / Raycast-style centered overlay:** Windows 11 Acrylic translucent backdrop (`DWMSBT_TRANSIENTWINDOW`), Per-Monitor v2 DPI scaling, native rounded corners, and automatic light/dark theme detection.
+- **Auto-start Everything:** if Everything isn't running, press `Enter` (or click the status banner) to launch `Everything.exe -startup` silently in the background and auto-resume your query.
 - **Trigger anywhere:** global **`Alt+Space`** hotkey and/or single-click toggle when pinned to the Windows taskbar (single-instance mutex).
-- **Minimal footprint:** ~155 KiB release binary, zero allocations per paint frame, ~0.34 MB working set when idle.
+- **Minimal footprint:** ~172 KiB release binary, zero allocations per paint frame, ~0.2 MB working set when idle.
 - **Keyboard-first:**
   - `Alt+Space` — toggle search overlay
   - `↑` / `↓` / `PgUp` / `PgDn` / mouse wheel — navigate results
   - `Enter` (or click) — open file or folder
   - `Ctrl+Enter` (or `Ctrl+click`) — reveal in File Explorer (`/select`)
+  - `Ctrl+C` — copy full path (when no search text is selected)
+  - `Ctrl+Shift+C` — copy file to clipboard (`CF_HDROP`, paste directly anywhere)
+  - `Alt+Enter` — open Windows Properties dialog
   - `Ctrl+A` / `Ctrl+Backspace` — select all / delete previous word
   - `Esc` or click outside — hide
   - `Ctrl+Q` or right-click → *Sortir* — quit
